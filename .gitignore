@@ -1,0 +1,13 @@
+dist/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.env
+chrome-profile/
+state*.json
+recipients.csv
+*.vcf
+/*.csv
+!examples/*.example.csv
+!examples/*.example.vcf

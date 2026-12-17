@@ -1,0 +1,94 @@
+{
+  "close": [
+    "Happy New Year, {first_name}! 🎉 So grateful for you this past year — wishing you the absolute best in {year}!",
+    "Happy New Year {first_name}!! 🥂 Hope {year} brings you tons of happiness, health, and good times!",
+    "Cheers to {year}, {first_name}! ✨ Really thankful to have you in my corner — let's make it a great one!",
+    "Happy {year}, {first_name}! 🎆 Wishing you an incredible year ahead, hope we catch up soon!",
+    "Hey {first_name}, Happy New Year! 🎉 Sending you lots of love and wishing you an amazing {year}!",
+    "Happy New Year, {first_name}! 🥂 Here's to another great year — hope {year} treats you wonderfully!",
+    "Wishing you the happiest New Year, {first_name}! ✨ Hope {year} is full of great memories for you!",
+    "Happy New Year {first_name}! 🎊 Grateful for all the good times — wishing you a fantastic {year}!",
+    "Cheers to a fresh start in {year}, {first_name}! 🥂 Hope tonight's a blast and the year ahead is even better!",
+    "Happy New Year, {first_name}! 🎆 Hope {year} brings you everything you're hoping for and more!",
+    "Hey {first_name} — Happy {year}! 🎉 Wishing you tons of laughs, good health, and great moments this year!",
+    "Happy New Year, {first_name}! ✨ So glad to have you in my life — here's to an unforgettable {year}!"
+  ],
+  "general": [
+    "Happy New Year, {first_name}! 🎉 Wishing you an awesome {year} ahead!",
+    "Happy New Year {first_name}! 🥂 Hope {year} brings you lots of good things!",
+    "Hey {first_name}, Happy New Year! ✨ Wishing you health, happiness, and a great {year}!",
+    "Happy {year}, {first_name}! 🎆 Hope you're having a great night and wishing you all the best this year!",
+    "Wishing you a wonderful New Year, {first_name}! 🎉 Hope {year} is a great one for you!",
+    "Happy New Year, {first_name}! 🎊 Cheers to a bright and exciting {year}!",
+    "Hey {first_name}! Happy New Year — hope {year} gets off to a fantastic start for you! ✨",
+    "Happy {year} {first_name}! 🥂 Wishing you good health, good vibes, and lots of wins this year!",
+    "Happy New Year, {first_name}! 🎆 Hope you have a fun night and an even better {year}!",
+    "Cheers to {year}, {first_name}! 🎉 Hope the new year brings you plenty of great moments!",
+    "Wishing you all the best in {year}, {first_name}! ✨ Happy New Year!",
+    "Happy New Year {first_name}!! 🎉 Hope {year} treats you really well!",
+    "Hey {first_name}, wishing you a very Happy New Year! 🥂 Here's to an awesome {year}!",
+    "Happy New Year, {first_name}! ✨ Hope {year} is full of good news and great times!",
+    "Cheers to a brand new year, {first_name}! 🎆 Wishing you a super happy and healthy {year}!",
+    "Happy New Year {first_name}! 🎊 Hope you're ringing in {year} in style!",
+    "Wishing you a fantastic start to {year}, {first_name}! 🎉 Happy New Year!",
+    "Hey {first_name}! Wishing you and yours a very Happy New Year and a great {year}! 🥂",
+    "Happy {year}, {first_name}! ✨ May this year bring you tons of joy and success!",
+    "Happy New Year, {first_name}! 🎉 Here's hoping {year} is your best year yet!",
+    "Warmest wishes for {year}, {first_name}! 🎆 Happy New Year!",
+    "Happy New Year {first_name}! 🥂 Wishing you a peaceful, fun, and rewarding {year}!",
+    "Hey {first_name}, cheers to {year}! 🎊 Hope the new year brings you lots to smile about!",
+    "Happy New Year, {first_name}! ✨ Hope you're having an awesome night — best wishes for {year}!"
+  ],
+  "no_name": [
+    "Happy New Year! 🎉 Wishing you an awesome {year} ahead!",
+    "Happy {year}! 🥂 Hope the new year brings you tons of good things!",
+    "Happy New Year!! ✨ Wishing you health, happiness, and a great {year}!",
+    "Cheers to {year}! 🎆 Hope you're having a wonderful New Year's!",
+    "Wishing you a very Happy New Year and a fantastic {year} ahead! 🎊",
+    "Happy New Year! 🎉 Here's to a bright, healthy, and exciting {year}!",
+    "Cheers to a brand new year! 🥂 Wishing you all the best in {year}!",
+    "Happy {year}! ✨ Hope tonight is a blast and the year ahead is even better!",
+    "Wishing you a great start to {year}! 🎆 Happy New Year!",
+    "Happy New Year! 🎊 Hope {year} brings you lots to celebrate!"
+  ],
+  "combinatorial": {
+    "general_openers": [
+      "Happy New Year, {first_name}!",
+      "Happy New Year {first_name}!",
+      "Hey {first_name}, Happy New Year!",
+      "Happy {year}, {first_name}!",
+      "Cheers to {year}, {first_name}!",
+      "Wishing you a Happy New Year, {first_name}!",
+      "Happy New Year to you, {first_name}!",
+      "Hey {first_name}, cheers to {year}!"
+    ],
+    "close_openers": [
+      "Happy New Year, {first_name}!!",
+      "Cheers to {year}, {first_name}!",
+      "Hey {first_name}, Happy {year}!",
+      "Happy New Year {first_name}!",
+      "Happy {year} to you, {first_name}!"
+    ],
+    "general_middles": [
+      "Hope {year} brings you lots of happiness and good health.",
+      "Wishing you an awesome year full of great moments.",
+      "Hope {year} treats you wonderfully from day one.",
+      "Here's to a bright, fun, and rewarding {year} ahead.",
+      "Hope you're ringing in {year} with great company.",
+      "Wishing you tons of wins, laughs, and good vibes in {year}.",
+      "May {year} be packed with good news and great adventures.",
+      "Hope the new year kicks off on an amazing note for you.",
+      "Wishing you a smooth, exciting, and joyful {year}.",
+      "Hope tonight's a blast and {year} is even better.",
+      "Sending warm wishes your way for a fantastic {year}.",
+      "Here's hoping {year} brings plenty of reasons to celebrate."
+    ],
+    "close_middles": [
+      "So grateful for you — wishing you the absolute best in {year}.",
+      "Here's to making even more great memories together in {year}.",
+      "Hope {year} brings you everything you've been hoping for.",
+      "Sending huge New Year's cheers your way — let's catch up soon in {year}."
+    ],
+    "emojis": ["🎉", "🥂", "✨", "🎆", "🎊"]
+  }
+}
