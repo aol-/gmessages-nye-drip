@@ -36,9 +36,15 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
+from zoneinfo import ZoneInfo
 
-__version__ = "1.0.0"
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+__version__ = "1.1.0"
 
 APP_NAME = "gmessages-nye-drip"
 MESSAGES_WEB_URL = "https://messages.google.com/web/conversations"
@@ -204,8 +210,22 @@ class ScheduledSend:
 
 @dataclasses.dataclass
 class SendResult:
-    status: str  # sent | dry_run_ok | skipped_existing_draft | skipped_already_greeted | failed
+    status: str  # sent | dry_run_ok | skipped_existing_draft | skipped_already_greeted | uncertain_sent | failed
     detail: str = ""
+
+
+COMPLETED_LEDGER_STATUSES = frozenset({"sent", "skipped_already_greeted"})
+NO_RETRY_LEDGER_STATUSES = frozenset({"sent", "skipped_already_greeted", "in_flight", "uncertain_sent"})
+AMBIGUOUS_LEDGER_STATUSES = frozenset({"in_flight", "uncertain_sent"})
+LEDGER_STATUS_PRECEDENCE = {
+    "sent": 5,
+    "skipped_already_greeted": 4,
+    "uncertain_sent": 3,
+    "in_flight": 2,
+    "skipped_existing_draft": 1,
+    "failed": 0,
+}
+ALLOWED_TEMPLATE_PLACEHOLDERS = frozenset({"first_name", "year"})
 
 
 # ---------------------------------------------------------------------------
@@ -256,18 +276,19 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
         raise
 
 
-def load_templates(config_dir: Path) -> dict[str, Any]:
+def load_templates(config_dir: Path, create_if_missing: bool = True) -> dict[str, Any]:
     user_templates = config_dir / "templates.json"
     default_templates = script_dir() / "templates.default.json"
     if user_templates.exists():
         return json.loads(user_templates.read_text(encoding="utf-8"))
     if default_templates.exists():
         data = json.loads(default_templates.read_text(encoding="utf-8"))
-        try:
-            ensure_private_dir(config_dir)
-            atomic_write_text(user_templates, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-        except OSError:
-            pass
+        if create_if_missing:
+            try:
+                ensure_private_dir(config_dir)
+                atomic_write_text(user_templates, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
         return data
     # Minimal fallback if launched standalone without templates.default.json
     return {
@@ -710,6 +731,60 @@ def select_best_phone(
     return best_norm, best_label, best_valid
 
 
+def canonicalize_phone_key(phone: str, country_code: str = "+1") -> str:
+    """Return a canonical E.164 deduplication key when valid, else stripped raw value."""
+    raw = (phone or "").strip()
+    if not raw:
+        return ""
+    norm, is_valid = normalize_phone(raw, country_code=country_code)
+    if is_valid and norm:
+        return norm
+    return norm or raw
+
+
+def deduplicate_recipients(
+    recipients: Sequence[Recipient],
+    country_code: str = "+1",
+) -> tuple[list[Recipient], list[tuple[str, int]]]:
+    """Deduplicate Recipients by canonical phone key so a contact can never be scheduled twice.
+
+    Returns (unique_recipients, [(canonical_phone, duplicate_row_count), ...]).
+    """
+    by_key: dict[str, Recipient] = {}
+    counts: dict[str, int] = {}
+    order: list[str] = []
+
+    for rec in recipients:
+        key = canonicalize_phone_key(rec.phone_e164, country_code=country_code)
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        if key not in by_key:
+            copied = dataclasses.replace(rec, phone_e164=key)
+            by_key[key] = copied
+            order.append(key)
+        else:
+            prev = by_key[key]
+            # Preserve enabled if either row was enabled; enrich missing fields
+            if rec.enabled and not prev.enabled:
+                prev.enabled = True
+                if prev.reason != "ok" and rec.reason == "ok":
+                    prev.reason = "ok"
+            if not prev.full_name and rec.full_name:
+                prev.full_name = rec.full_name
+            if not prev.first_name and rec.first_name:
+                prev.first_name = rec.first_name
+            if not prev.custom_message and rec.custom_message:
+                prev.custom_message = rec.custom_message
+            if prev.tier != "close" and rec.tier == "close":
+                prev.tier = "close"
+            if label_priority(rec.phone_label) > label_priority(prev.phone_label):
+                prev.phone_label = rec.phone_label
+
+    dupes = [(k, c) for k, c in counts.items() if c > 1]
+    return [by_key[k] for k in order], dupes
+
+
 def convert_raw_contacts(
     raw_contacts: Sequence[RawContact],
     country_code: str = "+1",
@@ -718,16 +793,20 @@ def convert_raw_contacts(
 ) -> list[Recipient]:
     """Convert raw contacts to deduplicated Recipients, preserving existing user edits on merge."""
     by_phone: dict[str, Recipient] = {}
+    existing_keys: set[str] = set()
     if existing_recipients:
-        for rec in existing_recipients:
+        deduped_existing, _ = deduplicate_recipients(existing_recipients, country_code=country_code)
+        for rec in deduped_existing:
             if rec.phone_e164:
                 by_phone[rec.phone_e164] = rec
+                existing_keys.add(rec.phone_e164)
 
     for raw in raw_contacts:
         picked = select_best_phone(raw.phones, country_code=country_code)
         if picked is None:
             continue
         phone_e164, phone_label, is_valid = picked
+        phone_key = canonicalize_phone_key(phone_e164, country_code=country_code)
 
         full_name = sanitize_display_name(raw.full_name)
         first_name = sanitize_first_name(
@@ -737,15 +816,15 @@ def convert_raw_contacts(
             prefer_nickname=prefer_nickname,
         )
         enabled, reason = evaluate_contact_safety(
-            phone_e164=phone_e164,
+            phone_e164=phone_key,
             is_valid_phone=is_valid,
             full_name=full_name,
             first_name=first_name,
             org_name=raw.org_name,
         )
 
-        if phone_e164 in by_phone:
-            prev = by_phone[phone_e164]
+        if phone_key in by_phone:
+            prev = by_phone[phone_key]
             # Keep user's existing enabled/tier/custom_message/first_name edits;
             # fill in missing metadata if new record is richer.
             if not prev.full_name and full_name:
@@ -754,11 +833,16 @@ def convert_raw_contacts(
                 prev.first_name = first_name
             if label_priority(phone_label) > label_priority(prev.phone_label):
                 prev.phone_label = phone_label
+            # Within the same fresh import batch (not pre-existing curated CSV),
+            # upgrade a nameless placeholder if a named duplicate appears later.
+            if phone_key not in existing_keys and prev.reason == "missing_name" and enabled:
+                prev.enabled = True
+                prev.reason = reason
             continue
 
-        by_phone[phone_e164] = Recipient(
+        by_phone[phone_key] = Recipient(
             enabled=enabled,
-            phone_e164=phone_e164,
+            phone_e164=phone_key,
             first_name=first_name,
             full_name=full_name,
             phone_label=phone_label,
@@ -784,19 +868,51 @@ def default_target_year(now: datetime.datetime | None = None) -> int:
     return dt.year + 1
 
 
+def _attach_target_local_tz(
+    naive_dt: datetime.datetime,
+    fallback_tz: datetime.tzinfo | None = None,
+) -> datetime.datetime:
+    """Attach timezone rules evaluated at naive_dt's target date (DST-safe).
+
+    Avoids capturing today's fixed UTC offset when scheduling across a DST boundary.
+    """
+    if fallback_tz is not None:
+        return naive_dt.replace(tzinfo=fallback_tz)
+    return naive_dt.astimezone()
+
+
 def default_start_time(now: datetime.datetime | None = None) -> datetime.datetime:
-    dt = now or datetime.datetime.now().astimezone()
-    tz = dt.tzinfo
-    year = default_target_year(dt)
-    return datetime.datetime(year, 1, 1, 0, 5, 0, tzinfo=tz)
+    if now is None:
+        dt = datetime.datetime.now().astimezone()
+        year = default_target_year(dt)
+        return _attach_target_local_tz(datetime.datetime(year, 1, 1, 0, 5, 0))
+    year = default_target_year(now)
+    naive = datetime.datetime(year, 1, 1, 0, 5, 0)
+    if now.tzinfo is None:
+        return _attach_target_local_tz(naive)
+    # Fixed-offset datetime.timezone obtained from datetime.now().astimezone() reflects only
+    # today's DST state (e.g. summer EDT -04:00). If it matches the host local offset at `now`
+    # and is not explicit UTC, evaluate OS local TZ rules at Jan 1 instead of stamping today's offset.
+    if (
+        isinstance(now.tzinfo, datetime.timezone)
+        and now.tzinfo != datetime.timezone.utc
+        and now.utcoffset() == now.astimezone().utcoffset()
+    ):
+        return _attach_target_local_tz(naive)
+    # Dynamic ZoneInfo (evaluated at Jan 1 automatically) or explicit UTC / custom fixed offset
+    return naive.replace(tzinfo=now.tzinfo)
 
 
 def parse_local_datetime(value: str, fallback_tz: datetime.tzinfo | None = None) -> datetime.datetime:
-    tz = fallback_tz or datetime.datetime.now().astimezone().tzinfo
-    cleaned = value.strip().replace(" ", "T")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Timestamp cannot be empty")
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    cleaned = cleaned.replace(" ", "T", 1)
     dt = datetime.datetime.fromisoformat(cleaned)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tz)
+        return _attach_target_local_tz(dt, fallback_tz=fallback_tz)
     return dt
 
 
@@ -893,33 +1009,203 @@ def assign_messages(
 # ---------------------------------------------------------------------------
 
 
+class RunLock:
+    """Advisory exclusive file lock preventing overlapping live runs."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        ensure_private_dir(self.path.parent)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                holder = ""
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    holder = os.read(fd, 256).decode("utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                os.close(fd)
+                detail = f" ({holder})" if holder else ""
+                raise RuntimeError(
+                    f"Another live gmessages-nye-drip run holds {self.path}{detail}. "
+                    "Aborting to prevent duplicate messages."
+                ) from exc
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        payload = f"pid={os.getpid()} started={datetime.datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.fsync(fd)
+        self._fd = fd
+
+    def release(self) -> None:
+        if self._fd is not None:
+            fd = self._fd
+            self._fd = None
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "RunLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def check_run_lock_busy(path: Path) -> tuple[bool, str]:
+    """Non-destructively probe whether another process currently holds RunLock."""
+    if not path.exists() or fcntl is None:
+        return False, ""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return False, ""
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                holder = os.read(fd, 256).decode("utf-8", errors="replace").strip()
+            except OSError:
+                holder = ""
+            return True, holder
+        except OSError:
+            return False, ""
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False, ""
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 class StateLedger:
-    def __init__(self, path: Path, year: int) -> None:
+    def __init__(self, path: Path, year: int, country_code: str = "+1") -> None:
         self.path = path
         self.year = year
+        self.country_code = country_code
         self.entries: dict[str, dict[str, Any]] = {}
         self.load()
+
+    def _key(self, phone: str) -> str:
+        return canonicalize_phone_key(phone, country_code=self.country_code)
 
     def load(self) -> None:
         if not self.path.exists():
             self.entries = {}
             return
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        self.entries = dict(data.get("entries") or {})
+        try:
+            raw_text = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Corrupt delivery ledger at {self.path}: {exc}. "
+                "Refusing to reset ledger automatically to prevent double-sending."
+            ) from exc
+        if not isinstance(data, dict) or not isinstance(data.get("entries", {}), dict):
+            raise RuntimeError(
+                f"Invalid delivery ledger structure at {self.path}. "
+                "Refusing to continue to prevent double-sending."
+            )
+        normalized: dict[str, dict[str, Any]] = {}
+        for raw_phone, entry in (data.get("entries") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            key = self._key(str(raw_phone))
+            if not key:
+                continue
+            # If duplicate phone representations exist in an older ledger, keep highest-precedence status
+            prev = normalized.get(key)
+            if prev is not None:
+                prev_rank = LEDGER_STATUS_PRECEDENCE.get(str(prev.get("status", "")), -1)
+                new_rank = LEDGER_STATUS_PRECEDENCE.get(str(entry.get("status", "")), -1)
+                if prev_rank >= new_rank:
+                    continue
+            normalized[key] = dict(entry)
+        self.entries = normalized
 
     def save(self) -> None:
+        if self.path.exists():
+            try:
+                bak_path = self.path.with_name(self.path.name + ".bak")
+                atomic_write_text(bak_path, self.path.read_text(encoding="utf-8"), mode=0o600)
+            except OSError:
+                pass
         payload = {
+            "schema_version": 2,
             "year": self.year,
             "updated_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             "entries": self.entries,
         }
         atomic_write_text(self.path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", mode=0o600)
 
+    def get_entry(self, phone_e164: str) -> dict[str, Any] | None:
+        key = self._key(phone_e164)
+        return self.entries.get(key)
+
     def is_completed(self, phone_e164: str) -> bool:
-        entry = self.entries.get(phone_e164)
+        entry = self.get_entry(phone_e164)
         if not entry:
             return False
-        return entry.get("status") in ("sent", "skipped_already_greeted")
+        return entry.get("status") in COMPLETED_LEDGER_STATUSES
+
+    def blocks_retry(self, phone_e164: str) -> bool:
+        """True if retrying this contact could double-send (sent, greeted, in_flight, uncertain_sent)."""
+        entry = self.get_entry(phone_e164)
+        if not entry:
+            return False
+        return entry.get("status") in NO_RETRY_LEDGER_STATUSES
+
+    def blocked_phones(self) -> set[str]:
+        return {p for p, e in self.entries.items() if e.get("status") in NO_RETRY_LEDGER_STATUSES}
+
+    def ambiguous_entries(self) -> dict[str, dict[str, Any]]:
+        return {p: e for p, e in self.entries.items() if e.get("status") in AMBIGUOUS_LEDGER_STATUSES}
+
+    def record_intent(
+        self,
+        phone_e164: str,
+        message: str,
+        first_name: str,
+    ) -> None:
+        """Write-ahead intent persisted atomically BEFORE clicking Send.
+
+        If the process crashes mid-send, 'in_flight' prevents automatic double-sends on resume.
+        """
+        key = self._key(phone_e164)
+        prev = self.entries.get(key) or {}
+        if prev.get("status") in NO_RETRY_LEDGER_STATUSES:
+            raise RuntimeError(f"Refusing to overwrite protected '{prev.get('status')}' ledger entry for {key}")
+        attempts = int(prev.get("attempts") or 0) + 1
+        self.entries[key] = {
+            "status": "in_flight",
+            "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "started_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "message": message,
+            "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest()[:16],
+            "first_name": first_name,
+            "error": "",
+            "attempts": attempts,
+            "pid": os.getpid(),
+        }
+        self.save()
 
     def record(
         self,
@@ -928,16 +1214,28 @@ class StateLedger:
         message: str,
         first_name: str,
         error: str = "",
+        from_intent: bool = False,
     ) -> None:
-        prev = self.entries.get(phone_e164) or {}
-        attempts = int(prev.get("attempts") or 0) + 1
-        self.entries[phone_e164] = {
+        key = self._key(phone_e164)
+        prev = self.entries.get(key) or {}
+        # Never allow a weaker outcome to overwrite a terminal completed record (sent / skipped_already_greeted)
+        # or downgrade an ambiguous uncertain_sent to a retryable failure.
+        prev_status = str(prev.get("status") or "")
+        if prev_status in COMPLETED_LEDGER_STATUSES and status != prev_status:
+            if LEDGER_STATUS_PRECEDENCE.get(status, -1) < LEDGER_STATUS_PRECEDENCE.get(prev_status, -1):
+                return
+        if prev_status == "uncertain_sent" and status in ("failed", "in_flight", "skipped_existing_draft"):
+            return
+        prev_attempts = int(prev.get("attempts") or 0)
+        attempts = prev_attempts if (from_intent and prev.get("status") == "in_flight") else prev_attempts + 1
+        self.entries[key] = {
             "status": status,
             "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
             "message": message,
+            "message_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest()[:16],
             "first_name": first_name,
             "error": error,
-            "attempts": attempts,
+            "attempts": max(1, attempts),
         }
         self.save()
 
@@ -964,11 +1262,28 @@ def build_schedule(
 
     Returns (schedule_items, warnings).
     """
-    target_year = year or start_at.year
-    done = completed_phones or set()
-    pending = [r for r in recipients if r.enabled and r.phone_e164 not in done]
+    if window_minutes <= 0:
+        raise ValueError("window_minutes must be positive")
+    if min_delay_sec < 0:
+        raise ValueError("min_delay_sec cannot be negative")
+    if max_per_hour < 1:
+        raise ValueError("max_per_hour must be at least 1")
+
+    target_year = year if year is not None else default_target_year(start_at)
+    done = {canonicalize_phone_key(p) for p in (completed_phones or set()) if p}
 
     warnings: list[str] = []
+    deduped, dupes = deduplicate_recipients(recipients)
+    if dupes:
+        dupe_list = ", ".join(f"{p} (x{c})" for p, c in dupes[:5])
+        suffix = f" (+{len(dupes) - 5} more)" if len(dupes) > 5 else ""
+        warnings.append(
+            f"DUPLICATE CONTACT GUARD: collapsed {len(dupes)} duplicate phone number(s) in recipients list: "
+            f"{dupe_list}{suffix}"
+        )
+
+    pending = [r for r in deduped if r.enabled and r.phone_e164 not in done]
+
     if not pending:
         return [], warnings
 
@@ -1523,6 +1838,7 @@ def create_review_server(
                             custom_message=str(item.get("custom_message", "")).strip(),
                         )
                     )
+                parsed_recs, _ = deduplicate_recipients(parsed_recs)
                 previews = assign_messages(parsed_recs, templates, year=year, seed=req_seed)
                 if parsed.path == "/api/recipients":
                     with lock:
@@ -1566,7 +1882,21 @@ def render_systemd_units(
             env_lines.append(f'Environment="{key}={escaped}"')
 
     start_iso = start_at.isoformat(timespec="seconds")
-    on_calendar = start_at.strftime("%Y-%m-%d %H:%M:%S")
+    tz_obj = start_at.tzinfo
+    if isinstance(tz_obj, ZoneInfo) and getattr(tz_obj, "key", None):
+        on_calendar = f"{start_at.strftime('%Y-%m-%d %H:%M:%S')} {tz_obj.key}"
+    elif start_at.utcoffset() == datetime.timedelta(0):
+        local_at_start = start_at.astimezone()
+        if local_at_start.utcoffset() == datetime.timedelta(0):
+            on_calendar = start_at.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            on_calendar = f"{start_at.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+    else:
+        local_at_start = start_at.astimezone()
+        if start_at.utcoffset() == local_at_start.utcoffset():
+            on_calendar = start_at.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            on_calendar = f"{start_at.astimezone(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"
     cmd_parts = list(exec_cmd) + [
         "run",
         "--start-at",
@@ -1844,11 +2174,33 @@ class GoogleMessagesDriver:
         except Exception:
             return ""
 
-    def _has_recent_outbound_nye(self) -> bool:
+    def _has_recent_outbound_nye(
+        self,
+        target_year: int | None = None,
+        planned_message: str = "",
+    ) -> bool:
         """Inspect ONLY outgoing message bubbles at the bottom of the thread."""
         assert self._page is not None
+        phrases = [
+            "happy new year",
+            "new year's",
+            "new years",
+            "brand new year",
+        ]
+        if target_year is not None:
+            phrases.extend(
+                [
+                    f"happy {target_year}",
+                    f"cheers to {target_year}",
+                    f"best in {target_year}",
+                    f"wishes for {target_year}",
+                ]
+            )
+        norm_planned = re.sub(r"\s+", " ", (planned_message or "").strip().lower())
+        planned_snippet = norm_planned[:32] if len(norm_planned) >= 12 else ""
+
         js = """
-        () => {
+        ([phrases, plannedSnippet]) => {
           const selectors = [
             'mws-message-wrapper[is-outgoing="true"]',
             'mws-message-wrapper.outgoing',
@@ -1868,8 +2220,14 @@ class GoogleMessagesDriver:
           }
           const tail = nodes.slice(-5);
           for (const el of tail) {
-            const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
-            if (txt.includes('happy new year')) {
+            const raw = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).toLowerCase();
+            const txt = raw.replace(/\\s+/g, ' ').trim();
+            for (const phrase of phrases) {
+              if (phrase && txt.includes(phrase)) {
+                return true;
+              }
+            }
+            if (plannedSnippet && txt.includes(plannedSnippet)) {
               return true;
             }
           }
@@ -1877,7 +2235,7 @@ class GoogleMessagesDriver:
         }
         """
         try:
-            return bool(self._page.evaluate(js))
+            return bool(self._page.evaluate(js, [phrases, planned_snippet]))
         except Exception:
             return False
 
@@ -1888,6 +2246,7 @@ class GoogleMessagesDriver:
         skip_if_draft: bool = True,
         skip_if_recent_outbound: bool = True,
         ui_dry_run: bool = False,
+        target_year: int | None = None,
     ) -> SendResult:
         assert self._page is not None
         banner = self._check_phone_disconnected_banner()
@@ -1958,8 +2317,11 @@ class GoogleMessagesDriver:
                 return SendResult("skipped_existing_draft", "Existing unfinished draft preserved")
 
         # Step 6: Safety Guard 2 — Outbound thread dedupe
-        if skip_if_recent_outbound and self._has_recent_outbound_nye():
-            return SendResult("skipped_already_greeted", "Recent outbound 'Happy New Year' already in thread")
+        if skip_if_recent_outbound and self._has_recent_outbound_nye(
+            target_year=target_year,
+            planned_message=message_text,
+        ):
+            return SendResult("skipped_already_greeted", "Recent outbound New Year greeting already in thread")
 
         # Step 7: Enter message cleanly (Shift+Enter for multi-line)
         composer.click()
@@ -2003,24 +2365,35 @@ class GoogleMessagesDriver:
         else:
             composer.press("Enter")
 
-        # Verify composer clears within 8s
-        clear_deadline = time.monotonic() + 8.0
-        cleared = False
-        while time.monotonic() < clear_deadline:
-            if not self._read_composer_text(composer).strip():
-                cleared = True
-                break
-            time.sleep(0.25)
+        # Once Send has been dispatched, any unexpected browser/DOM exception during
+        # confirmation MUST return 'uncertain_sent' (never retryable 'failed') to prevent double-sends.
+        try:
+            # Verify composer clears within 8s
+            clear_deadline = time.monotonic() + 8.0
+            cleared = False
+            while time.monotonic() < clear_deadline:
+                if not self._read_composer_text(composer).strip():
+                    cleared = True
+                    break
+                time.sleep(0.25)
 
-        if not cleared:
-            return SendResult("failed", "Composer did not clear after clicking Send")
+            if not cleared:
+                return SendResult("failed", "Composer did not clear after clicking Send")
 
-        time.sleep(1.5)
-        banner_after = self._check_phone_disconnected_banner()
-        if banner_after:
-            return SendResult("failed", f"Disconnected right after send: {banner_after}")
+            time.sleep(1.5)
+            banner_after = self._check_phone_disconnected_banner()
+            if banner_after:
+                return SendResult(
+                    "uncertain_sent",
+                    f"Composer cleared (likely submitted), then disconnected: {banner_after}",
+                )
 
-        return SendResult("sent", "Delivered to Google Messages web relay")
+            return SendResult("sent", "Delivered to Google Messages web relay")
+        except Exception as post_exc:
+            return SendResult(
+                "uncertain_sent",
+                f"Send dispatched, but post-click verification errored: {post_exc}",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2136,18 +2509,20 @@ def cmd_review(args: argparse.Namespace) -> int:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    config_dir = ensure_private_dir(Path(args.config_dir))
+    config_dir = Path(args.config_dir)
     recipients_path = config_dir / "recipients.csv"
     if not recipients_path.exists():
         print(f"No recipients.csv found at {recipients_path}. Run import-contacts first.", file=sys.stderr)
         return 1
 
     recipients = load_recipients_csv(recipients_path)
-    templates = load_templates(config_dir)
+    templates = load_templates(config_dir, create_if_missing=False)
     start_at = parse_local_datetime(args.start_at) if args.start_at else default_start_time()
-    year = args.year or start_at.year
+    year = args.year or default_target_year(start_at)
     ledger = StateLedger(config_dir / f"state-{year}.json", year=year)
-    completed = {p for p in ledger.entries if ledger.is_completed(p)}
+    blocked = ledger.blocked_phones()
+    completed_count = sum(1 for p in ledger.entries if ledger.is_completed(p))
+    ambiguous = ledger.ambiguous_entries()
 
     schedule, warnings = build_schedule(
         recipients=recipients,
@@ -2158,14 +2533,49 @@ def cmd_plan(args: argparse.Namespace) -> int:
         max_per_hour=args.max_per_hour,
         year=year,
         seed=args.seed,
-        completed_phones=completed,
+        completed_phones=blocked,
         shuffle=not args.no_shuffle,
     )
+
+    if ambiguous:
+        warnings.append(
+            f"AMBIGUOUS LEDGER GUARD: {len(ambiguous)} contact(s) marked in_flight/uncertain_sent "
+            "are automatically excluded from retry to prevent double-sending."
+        )
+
+    if getattr(args, "json", False):
+        payload = {
+            "year": year,
+            "recipients_file": str(recipients_path),
+            "start_at": start_at.isoformat(timespec="seconds"),
+            "pending_count": len(schedule),
+            "completed_count": completed_count,
+            "ambiguous_count": len(ambiguous),
+            "projected_finish": schedule[-1].scheduled_at.isoformat(timespec="seconds") if schedule else None,
+            "unique_messages": len({item.message for item in schedule}),
+            "warnings": warnings,
+            "schedule": [
+                {
+                    "index": item.index,
+                    "scheduled_at": item.scheduled_at.isoformat(timespec="seconds"),
+                    "phone_e164": item.recipient.phone_e164,
+                    "first_name": item.recipient.first_name,
+                    "tier": item.recipient.tier,
+                    "message": item.message,
+                }
+                for item in schedule
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
 
     print(f"=== New Year's Drip Plan (Target Year: {year}) ===")
     print(f"Recipients file : {recipients_path}")
     print(f"Start window    : {start_at.isoformat(timespec='seconds')}")
-    print(f"Pending sends   : {len(schedule)} (already completed in state-{year}.json: {len(completed)})")
+    print(
+        f"Pending sends   : {len(schedule)} "
+        f"(completed: {completed_count}, protected in_flight/uncertain: {len(ambiguous)} in state-{year}.json)"
+    )
     if schedule:
         end_at = schedule[-1].scheduled_at
         span_min = (end_at - schedule[0].scheduled_at).total_seconds() / 60.0
@@ -2185,28 +2595,59 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    config_dir = ensure_private_dir(Path(args.config_dir))
+    config_dir = Path(args.config_dir)
     recipients_path = config_dir / "recipients.csv"
     year = args.year or default_target_year()
     ledger = StateLedger(config_dir / f"state-{year}.json", year=year)
-    recipients = load_recipients_csv(recipients_path) if recipients_path.exists() else []
+    raw_recipients = load_recipients_csv(recipients_path) if recipients_path.exists() else []
+    recipients, dupes = deduplicate_recipients(raw_recipients)
     enabled = [r for r in recipients if r.enabled]
+    ambiguous = ledger.ambiguous_entries()
+    lock_busy, lock_holder = check_run_lock_busy(config_dir / f".run-{year}.lock")
 
     counts: dict[str, int] = {}
     for entry in ledger.entries.values():
         st = str(entry.get("status", "unknown"))
         counts[st] = counts.get(st, 0) + 1
 
+    blocked = ledger.blocked_phones()
+    pending_count = sum(1 for r in enabled if r.phone_e164 not in blocked)
+
+    if getattr(args, "json", False):
+        payload = {
+            "version": __version__,
+            "year": year,
+            "config_dir": str(config_dir),
+            "data_dir": str(Path(args.data_dir)),
+            "recipients_total": len(recipients),
+            "recipients_enabled": len(enabled),
+            "recipients_pending": pending_count,
+            "duplicate_phones_in_csv": [{"phone_e164": p, "count": c} for p, c in dupes],
+            "ledger_path": str(ledger.path),
+            "ledger_counts": counts,
+            "ambiguous_protected": sorted(ambiguous.keys()),
+            "run_lock_active": lock_busy,
+            "run_lock_holder": lock_holder,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
     print(f"=== gmessages-nye-drip Status (Year {year}) ===")
     print(f"Config dir : {config_dir}")
     print(f"Data dir   : {Path(args.data_dir)}")
-    print(f"Recipients : {len(enabled)} enabled / {len(recipients)} total")
+    print(f"Recipients : {len(enabled)} enabled / {len(recipients)} total ({pending_count} pending)")
+    if dupes:
+        print(f"Duplicates : {len(dupes)} duplicate phone(s) detected in recipients.csv")
     print(f"Ledger     : {ledger.path}")
     if counts:
         for st, cnt in sorted(counts.items()):
             print(f"  - {st}: {cnt}")
     else:
         print("  (no sends recorded yet)")
+    if ambiguous:
+        print(f"Warning    : {len(ambiguous)} in_flight/uncertain_sent contact(s) blocked from auto-retry")
+    if lock_busy:
+        print(f"Active run : YES ({lock_holder or 'lock held'})")
     return 0
 
 
@@ -2284,6 +2725,147 @@ def cmd_test_send(args: argparse.Namespace) -> int:
     return 0 if res.status in ("sent", "dry_run_ok") else 1
 
 
+def _execute_drip_schedule(
+    driver: Any,
+    schedule: Sequence[ScheduledSend],
+    ledger: StateLedger,
+    abort_after: datetime.datetime,
+    year: int,
+    min_delay_sec: float = 20.0,
+    max_consecutive_failures: int = 3,
+    skip_if_draft: bool = True,
+    skip_if_recent_outbound: bool = True,
+    ui_dry_run: bool = False,
+    now_fn: Callable[[], datetime.datetime] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    monotonic_fn: Callable[[], float] | None = None,
+) -> dict[str, int]:
+    """Execute scheduled sends with strict write-ahead idempotency and burst-pacing floor."""
+    get_now = now_fn or (lambda: datetime.datetime.now().astimezone())
+    do_sleep = sleep_fn or time.sleep
+    get_mono = monotonic_fn or time.monotonic
+
+    consecutive_failures = 0
+    sent_count = 0
+    skipped_count = 0
+    failed_count = 0
+    uncertain_count = 0
+    seen_this_run: set[str] = set()
+    last_send_mono: float | None = None
+
+    for item in schedule:
+        canon_phone = canonicalize_phone_key(item.recipient.phone_e164)
+        # Double-send belt-and-suspenders guard: check in-memory set AND on-disk ledger state
+        if canon_phone in seen_this_run or (not ui_dry_run and ledger.blocks_retry(canon_phone)):
+            skipped_count += 1
+            print(
+                f"[GUARD] #{item.index}/{len(schedule)} {canon_phone} "
+                "already completed/in_flight/seen; skipping to guarantee zero double-sends."
+            )
+            continue
+
+        now_loop = get_now()
+        if now_loop > abort_after:
+            print(f"Reached --abort-after cutoff ({abort_after.isoformat(timespec='seconds')}); stopping cleanly.")
+            break
+
+        sleep_sec = (item.scheduled_at - now_loop).total_seconds()
+        # Enforce minimum real inter-send spacing even if the previous browser send took longer than expected
+        if not ui_dry_run and last_send_mono is not None and min_delay_sec > 0:
+            elapsed_since_last = get_mono() - last_send_mono
+            min_gap_rem = min_delay_sec - elapsed_since_last
+            if min_gap_rem > sleep_sec:
+                sleep_sec = min_gap_rem
+
+        if sleep_sec > 0:
+            print(
+                f"[{now_loop.strftime('%H:%M:%S')}] Waiting {sleep_sec:.1f}s for "
+                f"#{item.index}/{len(schedule)} ({item.recipient.first_name or canon_phone})..."
+            )
+            do_sleep(sleep_sec)
+
+        # Re-check cutoff after sleep
+        if get_now() > abort_after:
+            print(f"Reached --abort-after cutoff ({abort_after.isoformat(timespec='seconds')}); stopping cleanly.")
+            break
+
+        seen_this_run.add(canon_phone)
+
+        if not ui_dry_run:
+            ledger.record_intent(
+                phone_e164=canon_phone,
+                message=item.message,
+                first_name=item.recipient.first_name,
+            )
+
+        try:
+            res = driver.send_one_message(
+                phone_e164=canon_phone,
+                message_text=item.message,
+                skip_if_draft=skip_if_draft,
+                skip_if_recent_outbound=skip_if_recent_outbound,
+                ui_dry_run=ui_dry_run,
+                target_year=year,
+            )
+        except Exception as exc:
+            res = SendResult("failed", str(exc))
+
+        if not ui_dry_run:
+            ledger.record(
+                phone_e164=canon_phone,
+                status=res.status,
+                message=item.message,
+                first_name=item.recipient.first_name,
+                error="" if res.status not in ("failed", "uncertain_sent") else res.detail,
+                from_intent=True,
+            )
+            if res.status in ("sent", "uncertain_sent"):
+                last_send_mono = get_mono()
+
+        ts_now = get_now().strftime("%H:%M:%S")
+        print(
+            f"[{ts_now}] #{item.index}/{len(schedule)} {canon_phone} "
+            f"({item.recipient.first_name or '-'}) -> {res.status} ({res.detail})"
+        )
+
+        if res.status in ("sent", "dry_run_ok"):
+            sent_count += 1
+            consecutive_failures = 0
+        elif res.status == "uncertain_sent":
+            uncertain_count += 1
+            consecutive_failures += 1
+            if consecutive_failures >= max_consecutive_failures:
+                return {
+                    "sent": sent_count,
+                    "skipped": skipped_count,
+                    "failed": failed_count,
+                    "uncertain": uncertain_count,
+                    "circuit_breaker": 1,
+                }
+        elif res.status.startswith("skipped"):
+            skipped_count += 1
+            consecutive_failures = 0
+        else:
+            failed_count += 1
+            consecutive_failures += 1
+            if consecutive_failures >= max_consecutive_failures:
+                return {
+                    "sent": sent_count,
+                    "skipped": skipped_count,
+                    "failed": failed_count,
+                    "uncertain": uncertain_count,
+                    "circuit_breaker": 1,
+                }
+
+    return {
+        "sent": sent_count,
+        "skipped": skipped_count,
+        "failed": failed_count,
+        "uncertain": uncertain_count,
+        "circuit_breaker": 0,
+    }
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if not args.dry_run:
         maybe_reexec_with_inhibit(args.no_inhibit)
@@ -2318,133 +2900,600 @@ def cmd_run(args: argparse.Namespace) -> int:
     templates = load_templates(config_dir)
     recipients = load_recipients_csv(recipients_path)
     if args.only:
-        only_norm, _ = normalize_phone(args.only)
-        recipients = [r for r in recipients if r.phone_e164 == only_norm]
+        only_norm = canonicalize_phone_key(args.only)
+        recipients = [r for r in recipients if canonicalize_phone_key(r.phone_e164) == only_norm]
 
-    ledger = StateLedger(config_dir / f"state-{year}.json", year=year)
-    completed = {p for p in ledger.entries if ledger.is_completed(p)}
+    lock_path = config_dir / f".run-{year}.lock"
+    run_lock: RunLock | None = None
+    if not args.dry_run and not args.ui_dry_run:
+        run_lock = RunLock(lock_path)
+        try:
+            run_lock.acquire()
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 3
 
-    effective_start = max(now, start_at)
-    schedule, warnings = build_schedule(
-        recipients=recipients,
-        templates=templates,
-        start_at=effective_start,
-        window_minutes=args.window_minutes,
-        min_delay_sec=args.min_delay_sec,
-        max_per_hour=args.max_per_hour,
-        year=year,
-        seed=args.seed,
-        completed_phones=completed,
-        shuffle=not args.no_shuffle,
-    )
+    try:
+        ledger = StateLedger(config_dir / f"state-{year}.json", year=year)
+        blocked = ledger.blocked_phones()
 
-    if args.limit and args.limit > 0:
-        schedule = schedule[: args.limit]
-
-    for w in warnings:
-        print(f"[!] {w}")
-
-    if not schedule:
-        print("Nothing to send (all enabled recipients are already completed or none enabled).")
-        return 0
-
-    if args.dry_run:
-        print(f"[DRY-RUN] Would send {len(schedule)} message(s) starting {effective_start.isoformat(timespec='seconds')}:")
-        for item in schedule:
-            print(f"  {item.index:3d}. [{item.scheduled_at.strftime('%H:%M:%S')}] {item.recipient.phone_e164} -> {item.message}")
-        return 0
-
-    profile_dir = data_dir / "chrome-profile"
-    consecutive_failures = 0
-    sent_count = 0
-    skipped_count = 0
-    failed_count = 0
-
-    with GoogleMessagesDriver(profile_dir=profile_dir, headless=_resolve_headless(args)) as driver:
-        ok, detail = driver.wait_for_ready(timeout_sec=45)
-        if not ok:
-            msg = f"Cannot start drip run: {detail}"
-            print(msg, file=sys.stderr)
-            notify_desktop("gmessages-nye-drip failed", msg)
-            return 1
-
-        wait_target = parse_local_datetime(args.wait_until) if args.wait_until else start_at
-        now_check = datetime.datetime.now().astimezone()
-        if wait_target > now_check:
-            wait_sec = (wait_target - now_check).total_seconds()
-            print(f"Session verified OK! Waiting {wait_sec:.0f}s until {wait_target.isoformat(timespec='seconds')}...")
-            while True:
-                rem = (wait_target - datetime.datetime.now().astimezone()).total_seconds()
-                if rem <= 0:
-                    break
-                time.sleep(min(30.0, rem))
-
-        notify_desktop(
-            "gmessages-nye-drip started",
-            f"Sending {len(schedule)} personalized New Year's texts over ~{args.window_minutes:g} min.",
+        effective_start = max(now, start_at)
+        schedule, warnings = build_schedule(
+            recipients=recipients,
+            templates=templates,
+            start_at=effective_start,
+            window_minutes=args.window_minutes,
+            min_delay_sec=args.min_delay_sec,
+            max_per_hour=args.max_per_hour,
+            year=year,
+            seed=args.seed,
+            completed_phones=blocked,
+            shuffle=not args.no_shuffle,
         )
 
-        for item in schedule:
-            now_loop = datetime.datetime.now().astimezone()
-            if now_loop > abort_after:
-                print(f"Reached --abort-after cutoff ({abort_after.isoformat(timespec='seconds')}); stopping cleanly.")
-                break
+        if args.limit and args.limit > 0:
+            schedule = schedule[: args.limit]
 
-            sleep_sec = (item.scheduled_at - now_loop).total_seconds()
-            if sleep_sec > 0:
-                print(
-                    f"[{now_loop.strftime('%H:%M:%S')}] Waiting {sleep_sec:.1f}s for "
-                    f"#{item.index}/{len(schedule)} ({item.recipient.first_name or item.recipient.phone_e164})..."
-                )
-                time.sleep(sleep_sec)
+        for w in warnings:
+            print(f"[!] {w}")
 
-            try:
-                res = driver.send_one_message(
-                    phone_e164=item.recipient.phone_e164,
-                    message_text=item.message,
-                    skip_if_draft=not args.no_skip_if_draft,
-                    skip_if_recent_outbound=not args.no_skip_if_recent_outbound,
-                    ui_dry_run=args.ui_dry_run,
-                )
-            except Exception as exc:
-                res = SendResult("failed", str(exc))
+        if not schedule:
+            print("Nothing to send (all enabled recipients are already completed/protected or none enabled).")
+            return 0
 
-            if not args.ui_dry_run:
-                ledger.record(
-                    phone_e164=item.recipient.phone_e164,
-                    status=res.status,
-                    message=item.message,
-                    first_name=item.recipient.first_name,
-                    error="" if res.status != "failed" else res.detail,
-                )
+        if args.dry_run:
+            print(f"[DRY-RUN] Would send {len(schedule)} message(s) starting {effective_start.isoformat(timespec='seconds')}:")
+            for item in schedule:
+                print(f"  {item.index:3d}. [{item.scheduled_at.strftime('%H:%M:%S')}] {item.recipient.phone_e164} -> {item.message}")
+            return 0
 
-            ts_now = datetime.datetime.now().strftime("%H:%M:%S")
-            print(
-                f"[{ts_now}] #{item.index}/{len(schedule)} {item.recipient.phone_e164} "
-                f"({item.recipient.first_name or '-'}) -> {res.status} ({res.detail})"
+        profile_dir = data_dir / "chrome-profile"
+        with GoogleMessagesDriver(profile_dir=profile_dir, headless=_resolve_headless(args)) as driver:
+            ok, detail = driver.wait_for_ready(timeout_sec=45)
+            if not ok:
+                msg = f"Cannot start drip run: {detail}"
+                print(msg, file=sys.stderr)
+                notify_desktop("gmessages-nye-drip failed", msg)
+                return 1
+
+            wait_target = parse_local_datetime(args.wait_until) if args.wait_until else start_at
+            now_check = datetime.datetime.now().astimezone()
+            if wait_target > now_check:
+                wait_sec = (wait_target - now_check).total_seconds()
+                print(f"Session verified OK! Waiting {wait_sec:.0f}s until {wait_target.isoformat(timespec='seconds')}...")
+                while True:
+                    rem = (wait_target - datetime.datetime.now().astimezone()).total_seconds()
+                    if rem <= 0:
+                        break
+                    time.sleep(min(30.0, rem))
+
+            notify_desktop(
+                "gmessages-nye-drip started",
+                f"Sending {len(schedule)} personalized New Year's texts over ~{args.window_minutes:g} min.",
             )
 
-            if res.status in ("sent", "dry_run_ok"):
-                sent_count += 1
-                consecutive_failures = 0
-            elif res.status.startswith("skipped"):
-                skipped_count += 1
-                consecutive_failures = 0
-            else:
-                failed_count += 1
-                consecutive_failures += 1
-                if consecutive_failures >= args.max_consecutive_failures:
-                    err_msg = (
-                        f"Circuit breaker tripped after {consecutive_failures} consecutive failures. "
-                        "Check phone connectivity and resume with `gmessages-nye-drip run`."
-                    )
-                    print(err_msg, file=sys.stderr)
-                    notify_desktop("gmessages-nye-drip paused", err_msg)
-                    return 1
+            stats = _execute_drip_schedule(
+                driver=driver,
+                schedule=schedule,
+                ledger=ledger,
+                abort_after=abort_after,
+                year=year,
+                min_delay_sec=args.min_delay_sec,
+                max_consecutive_failures=args.max_consecutive_failures,
+                skip_if_draft=not args.no_skip_if_draft,
+                skip_if_recent_outbound=not args.no_skip_if_recent_outbound,
+                ui_dry_run=args.ui_dry_run,
+            )
 
-    summary = f"Completed: {sent_count} sent, {skipped_count} skipped, {failed_count} failed."
-    print(f"\n=== {summary} ===")
-    notify_desktop("gmessages-nye-drip finished", summary)
+            if stats["circuit_breaker"]:
+                err_msg = (
+                    f"Circuit breaker tripped after {args.max_consecutive_failures} consecutive failures/uncertain sends. "
+                    "Check phone connectivity and resume with `gmessages-nye-drip run`."
+                )
+                print(err_msg, file=sys.stderr)
+                notify_desktop("gmessages-nye-drip paused", err_msg)
+                return 1
+
+        summary = (
+            f"Completed: {stats['sent']} sent, {stats['skipped']} skipped, "
+            f"{stats['uncertain']} uncertain_sent, {stats['failed']} failed."
+        )
+        print(f"\n=== {summary} ===")
+        notify_desktop("gmessages-nye-drip finished", summary)
+        return 0
+    finally:
+        if run_lock is not None:
+            run_lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Pre-Flight / Validation Readiness Report (Pure Read-Only Audit)
+# ---------------------------------------------------------------------------
+
+
+def _find_template_placeholder_errors(text: str) -> list[str]:
+    errors: list[str] = []
+    if text.count("{") != text.count("}"):
+        errors.append("unbalanced braces")
+    for m in re.finditer(r"\{([^{}]*)\}", text):
+        token = m.group(1)
+        if token not in ALLOWED_TEMPLATE_PLACEHOLDERS:
+            errors.append(f"unknown placeholder '{{{token}}}'")
+    return errors
+
+
+def _probe_chrome_binary() -> str | None:
+    if Path("/opt/google/chrome/google-chrome").is_file():
+        return "/opt/google/chrome/google-chrome"
+    for cand in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    return None
+
+
+def _probe_profile_lock_status(profile_dir: Path) -> tuple[str, str]:
+    lock_file = profile_dir / "SingletonLock"
+    if not lock_file.is_symlink():
+        return "clear", ""
+    try:
+        target = os.readlink(lock_file)
+    except OSError:
+        return "unknown", "unreadable SingletonLock"
+    if "-" not in target:
+        return "unknown", target
+    host_part, pid_part = target.rsplit("-", 1)
+    if host_part != socket.gethostname():
+        return "foreign", f"held on host {host_part} (PID {pid_part})"
+    try:
+        pid = int(pid_part)
+        os.kill(pid, 0)
+    except (ValueError, ProcessLookupError):
+        return "stale", f"stale lock from dead PID {pid_part}"
+    except PermissionError:
+        return "busy", f"live process PID {pid_part}"
+    return "busy", f"live process PID {pid_part}"
+
+
+def run_preflight(
+    config_dir: Path,
+    data_dir: Path,
+    start_at: datetime.datetime | None = None,
+    window_minutes: float = 60.0,
+    min_delay_sec: float = 20.0,
+    max_per_hour: int = 110,
+    year: int | None = None,
+    seed: int = 2027,
+    abort_after: datetime.datetime | None = None,
+    check_systemd: bool = False,
+    systemd_dir: Path | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Run a non-destructive pre-flight readiness audit across schedule, contacts, ledger & runtime."""
+    now_dt = now or datetime.datetime.now().astimezone()
+    target_start = start_at or (default_start_time() if now is None else default_start_time(now))
+    target_year = year if year is not None else default_target_year(target_start)
+    cutoff = abort_after or (target_start + datetime.timedelta(hours=4))
+
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    def add_check(name: str, status: str, detail: str, data: dict[str, Any] | None = None) -> None:
+        checks.append({"name": name, "status": status, "detail": detail, "data": data or {}})
+        if status == "error":
+            errors.append(f"{name}: {detail}")
+        elif status == "warn":
+            warnings.append(f"{name}: {detail}")
+
+    # 1. Timezone / DST & Launch Window
+    now_off = now_dt.utcoffset()
+    start_off = target_start.utcoffset()
+    local_at_start = target_start.astimezone()
+    dst_transition = now_off != start_off
+    secs_until = (target_start - now_dt).total_seconds()
+    tz_data = {
+        "now": now_dt.isoformat(timespec="seconds"),
+        "start_at": target_start.isoformat(timespec="seconds"),
+        "abort_after": cutoff.isoformat(timespec="seconds"),
+        "target_year": target_year,
+        "now_utc_offset": str(now_off),
+        "start_utc_offset": str(start_off),
+        "local_at_start_offset": str(local_at_start.utcoffset()),
+        "dst_offset_differs_from_now": dst_transition,
+        "seconds_until_start": round(secs_until, 1),
+    }
+    if now_dt > cutoff:
+        add_check(
+            "schedule_window",
+            "error",
+            f"Current time ({now_dt.isoformat(timespec='seconds')}) is past abort cutoff ({cutoff.isoformat(timespec='seconds')})",
+            tz_data,
+        )
+    elif start_off != local_at_start.utcoffset():
+        add_check(
+            "schedule_window",
+            "warn",
+            f"start_at offset ({start_off}) differs from host local offset at launch ({local_at_start.utcoffset()}); verify timezone intent",
+            tz_data,
+        )
+    else:
+        add_check(
+            "schedule_window",
+            "ok",
+            f"Launch {target_start.isoformat(timespec='seconds')} (T-{max(0.0, secs_until):.0f}s, year={target_year})",
+            tz_data,
+        )
+
+    # 2. Directories & privacy permissions
+    dir_issues: list[str] = []
+    for lbl, dpath in (("config_dir", config_dir), ("data_dir", data_dir)):
+        if dpath.exists():
+            try:
+                mode = dpath.stat().st_mode & 0o777
+                if mode & 0o077:
+                    dir_issues.append(f"{lbl} ({dpath}) has permissive mode {oct(mode)} (expected 0700)")
+            except OSError:
+                pass
+    if dir_issues:
+        add_check("directory_permissions", "warn", "; ".join(dir_issues))
+    else:
+        add_check("directory_permissions", "ok", f"config={config_dir} data={data_dir}")
+
+    # 3. Templates validation
+    user_templates_path = config_dir / "templates.json"
+    default_templates_path = script_dir() / "templates.default.json"
+    templates: dict[str, Any] | None = None
+    tpl_source = str(user_templates_path) if user_templates_path.exists() else str(default_templates_path)
+    try:
+        if user_templates_path.exists():
+            templates = json.loads(user_templates_path.read_text(encoding="utf-8"))
+        elif default_templates_path.exists():
+            templates = json.loads(default_templates_path.read_text(encoding="utf-8"))
+        else:
+            templates = load_templates(config_dir)
+        if not isinstance(templates, dict):
+            raise ValueError("templates.json root must be a JSON object")
+    except Exception as exc:
+        add_check("templates", "error", f"Failed to load templates ({tpl_source}): {exc}")
+        templates = None
+
+    deck_sizes: dict[str, int] = {}
+    if templates is not None:
+        tpl_errors: list[str] = []
+        for tier in ("close", "general", "no_name"):
+            deck = build_template_deck(templates, tier)
+            deck_sizes[tier] = len(deck)
+            if not deck:
+                tpl_errors.append(f"empty deck '{tier}'")
+            for entry in deck:
+                errs = _find_template_placeholder_errors(entry)
+                if errs:
+                    tpl_errors.append(f"{tier}: {', '.join(errs)}")
+                    break
+        if tpl_errors:
+            add_check("templates", "error", "; ".join(tpl_errors), {"source": tpl_source, "deck_sizes": deck_sizes})
+        else:
+            add_check(
+                "templates",
+                "ok",
+                f"Valid decks (close={deck_sizes['close']}, general={deck_sizes['general']}, no_name={deck_sizes['no_name']})",
+                {"source": tpl_source, "deck_sizes": deck_sizes},
+            )
+
+    # 4. Recipients CSV audit (duplicates, invalid phones, business flags, custom templates)
+    recipients_path = config_dir / "recipients.csv"
+    raw_recipients: list[Recipient] = []
+    unique_recipients: list[Recipient] = []
+    dupes: list[tuple[str, int]] = []
+    if not recipients_path.exists():
+        add_check("recipients_csv", "error", f"Missing {recipients_path}; run import-contacts first")
+    else:
+        try:
+            raw_recipients = load_recipients_csv(recipients_path)
+            unique_recipients, dupes = deduplicate_recipients(raw_recipients)
+        except Exception as exc:
+            add_check("recipients_csv", "error", f"Failed to parse {recipients_path}: {exc}")
+        else:
+            enabled_recs = [r for r in unique_recipients if r.enabled]
+            invalid_enabled = []
+            risky_enabled = []
+            no_name_enabled = []
+            bad_custom = []
+            for r in enabled_recs:
+                norm, valid = normalize_phone(r.phone_e164)
+                if not valid or not norm.startswith("+"):
+                    invalid_enabled.append(r.phone_e164)
+                else:
+                    safe_ok, safe_reason = evaluate_contact_safety(
+                        phone_e164=norm,
+                        is_valid_phone=valid,
+                        full_name=r.full_name,
+                        first_name=r.first_name,
+                    )
+                    if not safe_ok and safe_reason in ("shortcode_or_invalid", "toll_free_or_service"):
+                        risky_enabled.append(f"{r.phone_e164}({safe_reason})")
+                if not r.first_name.strip() and not r.custom_message.strip():
+                    no_name_enabled.append(r.phone_e164)
+                if r.custom_message.strip():
+                    cerrs = _find_template_placeholder_errors(r.custom_message)
+                    if cerrs:
+                        bad_custom.append(f"{r.phone_e164}: {', '.join(cerrs)}")
+
+            rec_data = {
+                "path": str(recipients_path),
+                "raw_rows": len(raw_recipients),
+                "unique_total": len(unique_recipients),
+                "enabled": len(enabled_recs),
+                "disabled": len(unique_recipients) - len(enabled_recs),
+                "duplicate_phones": [{"phone_e164": p, "count": c} for p, c in dupes],
+                "invalid_enabled": invalid_enabled,
+                "risky_enabled": risky_enabled,
+                "no_name_enabled_count": len(no_name_enabled),
+                "bad_custom_messages": bad_custom,
+            }
+            if not enabled_recs:
+                add_check("recipients_csv", "error", "0 enabled recipients in recipients.csv", rec_data)
+            elif invalid_enabled or bad_custom:
+                parts = []
+                if invalid_enabled:
+                    parts.append(f"{len(invalid_enabled)} enabled contact(s) have invalid/non-E.164 phone numbers")
+                if bad_custom:
+                    parts.append(f"{len(bad_custom)} enabled contact(s) have malformed custom_message placeholders")
+                add_check("recipients_csv", "error", "; ".join(parts), rec_data)
+            elif dupes or risky_enabled:
+                parts = []
+                if dupes:
+                    parts.append(f"{len(dupes)} duplicate phone(s) in recipients.csv (auto-collapsed at runtime)")
+                if risky_enabled:
+                    parts.append(f"{len(risky_enabled)} enabled contact(s) flagged toll-free/shortcode")
+                add_check("recipients_csv", "warn", "; ".join(parts), rec_data)
+            else:
+                add_check(
+                    "recipients_csv",
+                    "ok",
+                    f"{len(enabled_recs)} enabled / {len(unique_recipients)} unique contact(s) validated"
+                    + (f" ({len(no_name_enabled)} using no_name fallback)" if no_name_enabled else ""),
+                    rec_data,
+                )
+
+    # 5. State Ledger & RunLock idempotency audit
+    ledger_path = config_dir / f"state-{target_year}.json"
+    ledger: StateLedger | None = None
+    blocked_phones: set[str] = set()
+    try:
+        ledger = StateLedger(ledger_path, year=target_year)
+        blocked_phones = ledger.blocked_phones()
+        ambiguous = ledger.ambiguous_entries()
+        status_counts: dict[str, int] = {}
+        for e in ledger.entries.values():
+            st = str(e.get("status", "unknown"))
+            status_counts[st] = status_counts.get(st, 0) + 1
+        ledger_data = {
+            "path": str(ledger_path),
+            "exists": ledger_path.exists(),
+            "counts": status_counts,
+            "blocked_count": len(blocked_phones),
+            "ambiguous_phones": sorted(ambiguous.keys()),
+        }
+        if ambiguous:
+            add_check(
+                "delivery_ledger",
+                "warn",
+                f"{len(ambiguous)} contact(s) in in_flight/uncertain_sent state (protected from duplicate auto-resend)",
+                ledger_data,
+            )
+        else:
+            add_check(
+                "delivery_ledger",
+                "ok",
+                f"Ledger clean ({len(blocked_phones)} already completed/protected in state-{target_year}.json)",
+                ledger_data,
+            )
+    except Exception as exc:
+        add_check("delivery_ledger", "error", str(exc), {"path": str(ledger_path)})
+
+    lock_busy, lock_holder = check_run_lock_busy(config_dir / f".run-{target_year}.lock")
+    if lock_busy:
+        add_check("run_lock", "error", f"Active live run holds lock ({lock_holder})")
+    else:
+        add_check("run_lock", "ok", "No overlapping live run lock detected")
+
+    # 6. Schedule & Carrier/RCS Pacing Simulation
+    if templates is not None and unique_recipients and ledger is not None:
+        try:
+            sched, sched_warns = build_schedule(
+                recipients=unique_recipients,
+                templates=templates,
+                start_at=max(now_dt, target_start),
+                window_minutes=window_minutes,
+                min_delay_sec=min_delay_sec,
+                max_per_hour=max_per_hour,
+                year=target_year,
+                seed=seed,
+                completed_phones=blocked_phones,
+            )
+            unique_msgs = len({item.message for item in sched})
+            span_min = (
+                (sched[-1].scheduled_at - sched[0].scheduled_at).total_seconds() / 60.0
+                if len(sched) >= 2
+                else 0.0
+            )
+            pacing_data = {
+                "pending": len(sched),
+                "unique_messages": unique_msgs,
+                "span_minutes": round(span_min, 2),
+                "projected_finish": sched[-1].scheduled_at.isoformat(timespec="seconds") if sched else None,
+                "warnings": sched_warns,
+            }
+            if sched_warns:
+                add_check("pacing_simulation", "warn", "; ".join(sched_warns), pacing_data)
+            else:
+                add_check(
+                    "pacing_simulation",
+                    "ok",
+                    f"{len(sched)} pending message(s), {unique_msgs}/{len(sched)} unique, {span_min:.1f} min span",
+                    pacing_data,
+                )
+        except Exception as exc:
+            add_check("pacing_simulation", "error", f"Schedule validation failed: {exc}")
+
+    # 7. Browser / Chrome Profile Readiness (non-intrusive check)
+    profile_dir = data_dir / "chrome-profile"
+    chrome_bin = _probe_chrome_binary()
+    try:
+        import importlib.util
+
+        pw_available = importlib.util.find_spec("playwright") is not None
+    except Exception:
+        pw_available = False
+    profile_populated = profile_dir.is_dir() and any(
+        (profile_dir / marker).exists() for marker in ("Default", "Local State", "First Run")
+    )
+    lock_state, lock_detail = _probe_profile_lock_status(profile_dir)
+    rt_data = {
+        "playwright_importable": pw_available,
+        "chrome_binary": chrome_bin,
+        "profile_dir": str(profile_dir),
+        "profile_populated": profile_populated,
+        "profile_lock": lock_state,
+        "profile_lock_detail": lock_detail,
+    }
+    if lock_state == "busy":
+        add_check("browser_profile", "error", f"Chrome profile locked by {lock_detail}", rt_data)
+    elif not profile_populated:
+        add_check(
+            "browser_profile",
+            "warn",
+            f"Chrome profile at {profile_dir} is not paired yet (run `gmessages-nye-drip pair`)",
+            rt_data,
+        )
+    elif not pw_available:
+        add_check("browser_profile", "warn", "Playwright not found in active Python interpreter", rt_data)
+    else:
+        add_check(
+            "browser_profile",
+            "ok",
+            f"Profile ready ({profile_dir}), lock={lock_state}, chrome={chrome_bin or 'playwright-chromium'}",
+            rt_data,
+        )
+
+    # 8. Optional systemd timer/service consistency audit (never touches real user units in isolated /tmp runs)
+    if check_systemd or systemd_dir is not None:
+        u_dir = systemd_dir or _systemd_user_dir()
+        svc_p = u_dir / f"{APP_NAME}.service"
+        tmr_p = u_dir / f"{APP_NAME}.timer"
+        if not svc_p.exists() or not tmr_p.exists():
+            add_check(
+                "systemd_units",
+                "warn",
+                f"Unit files not installed in {u_dir} (service={svc_p.exists()}, timer={tmr_p.exists()})",
+            )
+        else:
+            svc_txt = svc_p.read_text(encoding="utf-8", errors="replace")
+            tmr_txt = tmr_p.read_text(encoding="utf-8", errors="replace")
+            m_cal = re.search(r"^OnCalendar=(.+)$", tmr_txt, re.MULTILINE)
+            m_start = re.search(r"--start-at\s+(\S+)", svc_txt)
+            cal_val = m_cal.group(1).strip() if m_cal else ""
+            start_arg = m_start.group(1).strip().strip('"') if m_start else ""
+            unit_data = {"service": str(svc_p), "timer": str(tmr_p), "on_calendar": cal_val, "exec_start_at": start_arg}
+            if not cal_val or not start_arg:
+                add_check("systemd_units", "warn", "Could not parse OnCalendar or --start-at from unit files", unit_data)
+            else:
+                try:
+                    exec_dt = parse_local_datetime(start_arg)
+                    tokens = cal_val.split()
+                    if len(tokens) < 2:
+                        raise ValueError(f"Malformed OnCalendar '{cal_val}'")
+                    naive_cal = datetime.datetime.fromisoformat(f"{tokens[0]}T{tokens[1]}")
+                    if len(tokens) >= 3:
+                        tz_tok = tokens[2]
+                        if tz_tok.upper() == "UTC":
+                            cal_dt = naive_cal.replace(tzinfo=datetime.timezone.utc)
+                        else:
+                            cal_dt = naive_cal.replace(tzinfo=ZoneInfo(tz_tok))
+                    else:
+                        cal_dt = _attach_target_local_tz(naive_cal)
+                    delta_sec = abs(
+                        (
+                            cal_dt.astimezone(datetime.timezone.utc)
+                            - exec_dt.astimezone(datetime.timezone.utc)
+                        ).total_seconds()
+                    )
+                    if delta_sec >= 1.0:
+                        add_check(
+                            "systemd_units",
+                            "error",
+                            f"Mismatch between timer OnCalendar='{cal_val}' ({cal_dt.isoformat(timespec='seconds')}) "
+                            f"and service --start-at '{start_arg}' ({exec_dt.isoformat(timespec='seconds')})",
+                            unit_data,
+                        )
+                    else:
+                        add_check(
+                            "systemd_units",
+                            "ok",
+                            f"Timer OnCalendar='{cal_val}' matches service --start-at '{start_arg}'",
+                            unit_data,
+                        )
+                except Exception as exc:
+                    add_check("systemd_units", "error", f"Invalid systemd schedule unit: {exc}", unit_data)
+
+    overall = "not_ready" if errors else ("ready_with_warnings" if warnings else "ready")
+    return {
+        "version": __version__,
+        "status": overall,
+        "ready": not errors,
+        "target_year": target_year,
+        "start_at": target_start.isoformat(timespec="seconds"),
+        "abort_after": cutoff.isoformat(timespec="seconds"),
+        "error_count": len(errors),
+        "warning_count": len(warnings),
+        "errors": errors,
+        "warnings": warnings,
+        "checks": checks,
+    }
+
+
+def format_preflight_report(report: dict[str, Any]) -> str:
+    lines = [
+        f"=== gmessages-nye-drip Pre-Flight Readiness Report (v{report['version']}) ===",
+        f"Overall Status : {report['status'].upper()} ({report['error_count']} error(s), {report['warning_count']} warning(s))",
+        f"Target Launch  : {report['start_at']} (Year {report['target_year']}, Abort cutoff: {report['abort_after']})",
+        "",
+    ]
+    badge_map = {"ok": "[ OK ]", "warn": "[WARN]", "error": "[FAIL]"}
+    for chk in report["checks"]:
+        badge = badge_map.get(chk["status"], "[INFO]")
+        lines.append(f"  {badge} {chk['name']:22s} {chk['detail']}")
+    return "\n".join(lines)
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    start_at = parse_local_datetime(args.start_at) if getattr(args, "start_at", None) else None
+    abort_after = parse_local_datetime(args.abort_after) if getattr(args, "abort_after", None) else None
+    systemd_dir = Path(args.systemd_dir) if getattr(args, "systemd_dir", None) else None
+    report = run_preflight(
+        config_dir=Path(args.config_dir),
+        data_dir=Path(args.data_dir),
+        start_at=start_at,
+        window_minutes=getattr(args, "window_minutes", 60.0),
+        min_delay_sec=getattr(args, "min_delay_sec", 20.0),
+        max_per_hour=getattr(args, "max_per_hour", 110),
+        year=getattr(args, "year", None),
+        seed=getattr(args, "seed", 2027),
+        abort_after=abort_after,
+        check_systemd=bool(getattr(args, "check_systemd", False)),
+        systemd_dir=systemd_dir,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_preflight_report(report))
+
+    if report["error_count"] > 0:
+        return 1
+    if getattr(args, "strict", False) and report["warning_count"] > 0:
+        return 1
     return 0
 
 
@@ -2531,8 +3580,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(default_data_dir()),
         help="Private directory for persistent Chrome profile",
     )
+    parser.add_argument(
+        "--preflight",
+        "--validate",
+        dest="preflight_flag",
+        action="store_true",
+        help="Run non-destructive pre-flight / readiness validation report and exit",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (for --preflight/--validate)")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as failures during --preflight/--validate")
+    parser.add_argument("--check-systemd", action="store_true", help="Also inspect systemd --user timer/service units during --preflight")
+    parser.add_argument("--systemd-dir", default=None, help="Override systemd unit directory for --preflight")
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
 
     # import-contacts
     p_imp = sub.add_parser("import-contacts", help="Import Google Contacts CSV or vCard (.vcf) into recipients.csv")
@@ -2562,11 +3622,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--year", type=int, default=None, help="Override {year} placeholder")
     p_plan.add_argument("--seed", type=int, default=2027, help="Deterministic shuffle & template seed")
     p_plan.add_argument("--no-shuffle", action="store_true", help="Keep recipients.csv order instead of shuffling")
+    p_plan.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output schedule plan as JSON")
     p_plan.set_defaults(func=cmd_plan)
+
+    # preflight / validate
+    for sub_name, sub_help in (
+        ("preflight", "Run comprehensive read-only pre-flight readiness & idempotency audit"),
+        ("validate", "Alias for preflight readiness validation report"),
+    ):
+        p_pre = sub.add_parser(sub_name, help=sub_help)
+        p_pre.add_argument("--start-at", default=None, help="Launch timestamp (ISO; default: upcoming Jan 1 00:05:00)")
+        p_pre.add_argument("--abort-after", default=None, help="Safety cutoff ISO timestamp (default: start_at + 4 hours)")
+        p_pre.add_argument("--window-minutes", type=float, default=60.0, help="Drip window in minutes (default: 60)")
+        p_pre.add_argument("--min-delay-sec", type=float, default=20.0, help="Minimum delay between messages (default: 20)")
+        p_pre.add_argument("--max-per-hour", type=int, default=110, help="Carrier/RCS hourly safety cap (default: 110)")
+        p_pre.add_argument("--year", type=int, default=None, help="Override target campaign year")
+        p_pre.add_argument("--seed", type=int, default=2027, help="Deterministic shuffle & template seed")
+        p_pre.add_argument("--check-systemd", action="store_true", default=argparse.SUPPRESS, help="Also verify systemd --user timer/service units")
+        p_pre.add_argument("--systemd-dir", default=argparse.SUPPRESS, help="Override systemd unit directory to inspect")
+        p_pre.add_argument("--strict", action="store_true", default=argparse.SUPPRESS, help="Exit non-zero on warnings as well as errors")
+        p_pre.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output machine-readable JSON readiness report")
+        p_pre.set_defaults(func=cmd_preflight)
 
     # status
     p_stat = sub.add_parser("status", help="Show curated recipient counts and delivery ledger summary")
     p_stat.add_argument("--year", type=int, default=None, help="Target campaign year")
+    p_stat.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output status summary as JSON")
     p_stat.set_defaults(func=cmd_status)
 
     # pair
@@ -2642,6 +3723,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
+        if getattr(args, "preflight_flag", False) and not getattr(args, "command", None):
+            return int(cmd_preflight(args))
+        if not getattr(args, "command", None):
+            parser.print_help()
+            return 2
         return int(args.func(args))
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)

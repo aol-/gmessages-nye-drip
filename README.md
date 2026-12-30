@@ -8,11 +8,14 @@ Consumer phone numbers are aggressively monitored by mobile carriers and Google'
 
 - **120+ unique natural festive variations** (`templates.default.json`, customizable in `~/.config/gmessages-nye-drip/templates.json`) with `{first_name}`, `{year}`, `close`/`general` tiers, and deterministic round-robin deck assignment so virtually every recipient receives a distinct message.
 - **Randomized human-like jitter & pacing floor** (`--min-delay-sec 20`, `--max-per-hour 110`): shuffles recipient order (avoiding alphabetical lockstep), spreads deliveries naturally across `--window-minutes 60`, and warns/auto-extends if your enabled count exceeds safe hourly limits.
-- **Double-text & draft protection:**
-  - Atomic delivery ledger (`~/.config/gmessages-nye-drip/state-<year>.json`) ensures resuming after any interruption never double-texts a contact.
+- **Double-text, crash-resume & draft protection (`v1.1.0`):**
+  - Two-phase write-ahead atomic delivery ledger (`~/.config/gmessages-nye-drip/state-<year>.json` + `.bak` backup) records `in_flight` intent *before* clicking Send, preserves `uncertain_sent` if the phone disconnects right after the composer clears, refuses to reset corrupt ledgers, and holds an exclusive `flock` run lock (`.run-<year>.lock`) so overlapping runs or crash resumes NEVER double-text a contact.
+  - Canonical E.164 phone deduplication across CSV imports, manual spreadsheet edits, review UI saves, ledger lookups, and schedule building.
+  - DST-safe target-date local timezone resolution (`America/New_York` / OS local TZ rules evaluated at Jan 1, not the current date) and monotonic minimum inter-send delay enforcement.
   - Preserves existing unfinished drafts inside any contact's composer (`skipped_existing_draft`).
-  - Inspects only **outgoing** recent messages in a thread (`skipped_already_greeted`) so you never double-send if you manually texted someone at 12:01 AM — while still replying normally if *they* texted *you* `"Happy New Year!"` first.
+  - Inspects only **outgoing** recent messages in a thread (`skipped_already_greeted` across `"Happy New Year"`, `"Happy {year}"`, `"Cheers to {year}"`, and exact planned message snippets) so you never double-send if you manually texted someone at 12:01 AM — while still replying normally if *they* texted *you* `"Happy New Year!"` first.
   - Refuses to send if a stale `systemd` timer wakes up days late (`--abort-after`, default `start_at + 4 hours`), and wraps live runs with `systemd-inhibit --what=idle:sleep`.
+- **Pre-Flight Readiness Validation (`--preflight` / `--validate`):** Non-destructive end-to-end audit checking timezone/DST offsets, `recipients.csv` duplicates & phone validity, template placeholders, ledger integrity & ambiguous entries, active run locks, pacing simulation, Chrome profile status, and `systemd` timer/service consistency (`--check-systemd`, `--json`, `--strict`).
 
 ## Quick Setup
 
@@ -60,12 +63,22 @@ gmessages-nye-drip review
 
 You can also edit `~/.config/gmessages-nye-drip/recipients.csv` directly in any spreadsheet or text editor.
 
-### 4. Preview Midnight Plan & Run a Self-Test
+### 4. Pre-Flight Readiness Audit, Preview Plan & Self-Test
+
+Run a non-destructive pre-flight readiness check (verifies timezone/DST offset, contact deduplication, template placeholders, ledger integrity, pacing rate, Chrome profile, and optional `systemd` timer consistency without opening Chrome or sending any SMS):
+
+```bash
+gmessages-nye-drip --preflight
+# Or subcommand with JSON & systemd timer cross-check:
+gmessages-nye-drip preflight --check-systemd --json
+gmessages-nye-drip validate --strict
+```
 
 Preview the exact shuffled timestamps, pacing rate, and personalized messages without opening a browser:
 
 ```bash
 gmessages-nye-drip plan --start-at "2027-01-01T00:05:00" --window-minutes 60
+gmessages-nye-drip status --json
 ```
 
 Test end-to-end delivery on **your own phone number** first:
